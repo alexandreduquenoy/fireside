@@ -517,32 +517,86 @@ function resize(){
 }
 new ResizeObserver(resize).observe(fig);
 
-/* ---------- Sound: all synthesized, nothing loaded ---------- */
-let ac=null,master,white,rumbleG,hissG,bellG;
-function loopSrc(buf,type,f,q){const s=ac.createBufferSource();s.buffer=buf;s.loop=true;const fl=ac.createBiquadFilter();fl.type=type;fl.frequency.value=f;fl.Q.value=q;const g=ac.createGain();g.gain.value=0;s.connect(fl);fl.connect(g);g.connect(master);s.start();return g}
+/* ---------- Sound: every layer is synthesized here, nothing is downloaded ---------- */
+const SR=48000,rnd=()=>Math.random()*2-1;
+function biq(type,f,Q){const w=2*Math.PI*f/SR,cs=Math.cos(w),al=Math.sin(w)/(2*Q);let b0,b1,b2;if(type==='lp'){b0=(1-cs)/2;b1=1-cs;b2=b0}else if(type==='hp'){b0=(1+cs)/2;b1=-(1+cs);b2=b0}else{b0=al;b1=0;b2=-al}const a0=1+al;return{b0:b0/a0,b1:b1/a0,b2:b2/a0,a1:-2*cs/a0,a2:(1-al)/a0,x1:0,x2:0,y1:0,y2:0}}
+function bq(s,x){const y=s.b0*x+s.b1*s.x1+s.b2*s.x2-s.a1*s.y1-s.a2*s.y2;s.x2=s.x1;s.x1=x;s.y2=s.y1;s.y1=y;return y}
+function vnoise(rate){let a=Math.random(),b=Math.random(),p=0;const st=rate/SR;return()=>{p+=st;if(p>=1){p-=1;a=b;b=Math.random()}return a+(b-a)*(1-Math.cos(p*Math.PI))/2}}
+function loopify(a,L,X){for(let i=0;i<X;i++){const k=i/X;a[i]=a[i]*k+a[L+i]*(1-k)}return a.slice(0,L)}
+function rmsNorm(chs,target){let s=0,n=0;for(const c of chs)for(let i=0;i<c.length;i++){s+=c[i]*c[i];n++}const g=target/Math.sqrt(s/n||1);let pk=0;for(const c of chs)for(let i=0;i<c.length;i++){c[i]*=g;const v=Math.abs(c[i]);if(v>pk)pk=v}if(pk>.98)for(const c of chs)for(let i=0;i<c.length;i++)c[i]*=.98/pk;return chs}
+function peakNorm(a,pk){let m=0;for(let i=0;i<a.length;i++)m=Math.max(m,Math.abs(a[i]));const g=m?pk/m:1;for(let i=0;i<a.length;i++)a[i]*=g;return a}
+/* low flame flutter: noise band whose loudness follows a clipped very-low-frequency "flap" */
+function genRoar(sec){const L=sec*SR,X=SR/2,out=[];for(let ch=0;ch<2;ch++){const a=new Float32Array(L+X),flap=biq('bp',26,1.1),hp=biq('hp',30,.7),band=biq('bp',115,.75),lp=biq('lp',480,.7),s1=vnoise(.8),s2=vnoise(.31);
+ for(let i=0;i<L+X;i++){let f=bq(flap,rnd())*95;f=f>1?1:f<-1?-1:f;f=bq(hp,f);const env=(.3+.7*Math.abs(f))*(.35+1.3*s1()**2)*(.6+.6*s2());a[i]=bq(lp,bq(band,rnd())*env)}out.push(loopify(a,L,X))}return rmsNorm(out,.2)}
+/* hiss: bright noise that comes in gusts */
+function genHiss(sec){const L=sec*SR,X=SR/2,out=[];for(let ch=0;ch<2;ch++){const a=new Float32Array(L+X),hp=biq('hp',1700,.7),lp=biq('lp',7200,.7),m1=vnoise(2.1),m2=vnoise(13),m3=vnoise(.37);
+ for(let i=0;i<L+X;i++){const e=(.1+1.7*m1()**3)*(.65+.35*m2())*(.45+.8*m3());a[i]=bq(lp,bq(hp,rnd()))*e}out.push(loopify(a,L,X))}return rmsNorm(out,.2)}
+/* fine crackle bed: sparse tiny resonant clicks, mostly small, some bigger, spread across the stereo field */
+function genDust(sec){const L=sec*SR,X=SR/2,N=L+X,l=new Float32Array(N),r=new Float32Array(N),rate=vnoise(.55);let i=0;
+ while(true){const rt=6+60*rate()**2;i+=Math.max(1,Math.round(-Math.log(1-Math.random())/rt*SR));if(i>=N)break;
+  const A=.05+.95*Math.random()**5,tau=(.00015+.0011*Math.random())*SR,len=Math.min(N-i,Math.round(tau*7)),f=biq('bp',1300+5800*Math.random(),.8+1.8*Math.random()),pn=Math.random(),gl=Math.cos(pn*Math.PI/2),gr=Math.sin(pn*Math.PI/2);
+  for(let j=0;j<len;j++){const v=bq(f,rnd())*Math.exp(-j/tau)*A;l[i+j]+=v*gl;r[i+j]+=v*gr}}
+ return rmsNorm([loopify(l,L,X),loopify(r,L,X)],.2)}
+/* single crack: a chain of 1 to 4 resonant snaps, with a little woody body */
+function genCrackle(){const len=Math.round((.05+.09*Math.random())*SR),a=new Float32Array(len);let t0=0;const n=1+(Math.random()*4|0);
+ for(let k=0;k<n;k++){const A=k?.15+.45*Math.random():1,tau=(.0002+.0016*Math.random())*SR,f=biq('bp',1200+4800*Math.random(),.7+1.8*Math.random()),lp=biq('lp',250+350*Math.random(),.7),L=Math.min(len-t0,Math.round(tau*8));
+  for(let j=0;j<L;j++){const e=Math.exp(-j/tau)*A,x=rnd();a[t0+j]+=bq(f,x)*e*1.4+bq(lp,x)*e*.6}t0+=Math.round((.003+.027*Math.random())*SR);if(t0>=len-10)break}
+ return peakNorm(a,.95)}
+/* pop: sharp transient, a short pitched body that drops, a noisy burst, then a spray of sap crackles */
+function genPop(){const len=Math.round((.18+.17*Math.random())*SR),a=new Float32Array(len),f0=380+520*Math.random(),tb=(.008+.014*Math.random())*SR,tn=(.01+.02*Math.random())*SR,bp=biq('bp',900+1300*Math.random(),1.2),cl=SR*.0006;let ph=0,ph2=0;
+ for(let j=0;j<len;j++){const fr=f0*(1+.25*Math.exp(-j/tb));ph+=2*Math.PI*fr/SR;ph2+=2*Math.PI*fr*2.3/SR;a[j]=(j<cl?rnd()*(1-j/cl)*1.2:0)+Math.sin(ph)*Math.exp(-j/tb)*.8+Math.sin(ph2)*Math.exp(-j/(tb*.6))*.3+bq(bp,rnd())*Math.exp(-j/tn)*1.2}
+ let t0=Math.round((.02+.03*Math.random())*SR);for(let k=0,n=3+(Math.random()*5|0);k<n;k++){const tau=(.0002+.0008*Math.random())*SR,f=biq('bp',2000+4500*Math.random(),1.5),A=.25+.6*Math.random(),L=Math.min(len-t0,Math.round(tau*8));for(let j=0;j<L;j++)a[t0+j]+=bq(f,rnd())*Math.exp(-j/tau)*A*3;t0+=Math.round((.008+.027*Math.random())*SR);if(t0>=len-10)break}
+ for(let j=0;j<400;j++)a[len-1-j]*=j/400;return peakNorm(a,.95)}
+/* small room: dark, short decaying tail */
+function genIR(sec){const L=Math.round(sec*SR),out=[];for(let ch=0;ch<2;ch++){const a=new Float32Array(L);let s=0;for(let i=0;i<L;i++){const t=i/SR;s+=(rnd()-s)*(.06+.6*Math.exp(-t/.12));a[i]=t<.003?0:s*Math.exp(-t/.3)}for(let e=0;e<9;e++)a[Math.round((.004+.04*Math.random())*SR)]+=(Math.random()-.5)*1.4;out.push(peakNorm(a,.5))}return out}
+const SB={};
+const genSteps=[()=>SB.roar=genRoar(11),()=>SB.hiss=genHiss(9),()=>SB.dust=genDust(13),()=>SB.cr=Array.from({length:30},genCrackle),()=>SB.pop=Array.from({length:10},genPop),()=>SB.ir=genIR(1.3)];
+let genI=0;function genNext(){if(genI<genSteps.length){genSteps[genI++]();setTimeout(genNext,20)}else{SB.ready=true;if(ac)attachBeds()}}
+setTimeout(genNext,700);
+
+let ac=null,master,white,wet,bellG,roarG,hissG,dustG,crBufs=null,popBufs=null,bedsOn=false;
+const toBuf=chs=>{const b=ac.createBuffer(chs.length,chs[0].length,SR);chs.forEach((c,i)=>b.copyToChannel(c,i));return b};
+function loopBuf(chs){const s=ac.createBufferSource();s.buffer=toBuf(chs);s.loop=true;const g=ac.createGain();g.gain.value=0;s.connect(g);g.connect(master);s.start(0,Math.random()*s.buffer.duration);return g}
+function attachBeds(){if(bedsOn||!ac)return;bedsOn=true;roarG=loopBuf(SB.roar);hissG=loopBuf(SB.hiss);dustG=loopBuf(SB.dust);crBufs=SB.cr.map(c=>toBuf([c]));popBufs=SB.pop.map(c=>toBuf([c]));const cv2=ac.createConvolver();cv2.buffer=toBuf(SB.ir);master.connect(cv2);cv2.connect(wet)}
 function ensureAudio(){
  try{if(!ac){const C=window.AudioContext||window.webkitAudioContext;if(!C)return;
-   ac=new C();master=ac.createGain();master.gain.value=muted?0:.85;const comp=ac.createDynamicsCompressor();master.connect(comp);comp.connect(ac.destination);
-   const sr=ac.sampleRate;white=ac.createBuffer(1,sr*2,sr);const w=white.getChannelData(0);for(let i=0;i<w.length;i++)w[i]=Math.random()*2-1;
-   const brown=ac.createBuffer(1,sr*4,sr),b=brown.getChannelData(0);let l=0;for(let i=0;i<b.length;i++){l=(l+.02*(Math.random()*2-1))/1.02;b[i]=l*3.5}
-   rumbleG=loopSrc(brown,'lowpass',320,.7);hissG=loopSrc(white,'bandpass',3200,.6);bellG=loopSrc(brown,'lowpass',900,.5)}
+   ac=new C();const comp=ac.createDynamicsCompressor();comp.threshold.value=-14;comp.ratio.value=3;comp.connect(ac.destination);
+   const out=ac.createGain();out.gain.value=muted?0:1;out.connect(comp);master=ac.createGain();master.gain.value=.9;master.connect(out);wet=ac.createGain();wet.gain.value=.28;wet.connect(out);master.out=out;
+   white=ac.createBuffer(1,SR*2,SR);const w=white.getChannelData(0);for(let i=0;i<w.length;i++)w[i]=rnd();
+   const s=ac.createBufferSource();s.buffer=white;s.loop=true;const f=ac.createBiquadFilter();f.type='bandpass';f.frequency.value=480;f.Q.value=.6;bellG=ac.createGain();bellG.gain.value=0;s.connect(f);f.connect(bellG);bellG.connect(master);s.start();
+   if(SB.ready)attachBeds()}
   if(ac.state==='suspended'&&!muted)ac.resume().catch(()=>{})}catch(e){}
 }
 function out(node,p){if(ac.createStereoPanner){const s=ac.createStereoPanner();s.pan.value=clamp(p||0,-1,1);node.connect(s);s.connect(master)}else node.connect(master)}
-function hit(type,f,q,vol,dur,when,p){if(!ac||muted)return;const t0=ac.currentTime+(when||0),s=ac.createBufferSource();s.buffer=white;const fl=ac.createBiquadFilter();fl.type=type;fl.frequency.value=f;fl.Q.value=q;const g=ac.createGain();g.gain.setValueAtTime(.0001,t0);g.gain.linearRampToValueAtTime(vol,t0+.001);g.gain.exponentialRampToValueAtTime(.0001,t0+dur);s.connect(fl);fl.connect(g);out(g,p);s.start(t0,Math.random()*1.5,dur+.05)}
-function crackSnd(p,big){if(!ac||muted)return;if(big){hit('bandpass',R(700,1300),1.5,.7,.05,0,p);hit('highpass',3000,.7,.3,.02,.012,p);return}let w=0;const n=1+(Math.random()*4|0);for(let i=0;i<n;i++){hit('bandpass',R(1800,5500),R(1,4),R(.08,.3),R(.004,.018),w,p);w+=R(.006,.05)}}
-function thudSnd(p,v){if(!ac||muted)return;const t0=ac.currentTime,o=ac.createOscillator(),g=ac.createGain();o.type='sine';o.frequency.setValueAtTime(150,t0);o.frequency.exponentialRampToValueAtTime(50,t0+.2);g.gain.setValueAtTime(.0001,t0);g.gain.linearRampToValueAtTime(.55*v,t0+.006);g.gain.exponentialRampToValueAtTime(.0001,t0+.35);o.connect(g);out(g,p);o.start(t0);o.stop(t0+.4);hit('lowpass',900,.7,.35*v,.14,0,p);hit('bandpass',420,6,.25*v,.07,0,p)}
-function whistleSnd(p){if(!ac||muted)return;const t0=ac.currentTime,d=R(.8,2),o=ac.createOscillator(),lf=ac.createOscillator(),lg=ac.createGain(),g=ac.createGain();o.frequency.value=R(1100,2300);lf.frequency.value=R(4,8);lg.gain.value=R(8,25);lf.connect(lg);lg.connect(o.frequency);g.gain.setValueAtTime(.0001,t0);g.gain.linearRampToValueAtTime(.025,t0+.3);g.gain.linearRampToValueAtTime(.018,t0+d*.7);g.gain.exponentialRampToValueAtTime(.0001,t0+d);o.connect(g);out(g,p);o.start(t0);lf.start(t0);o.stop(t0+d+.05);lf.stop(t0+d+.05)}
-function strikeSnd(){hit('highpass',2600,.8,.3,.16);hit('bandpass',1400,.6,.18,.6,.12)}
-function scrapeSnd(p){hit('bandpass',650,1.4,.3,.32,0,p);hit('bandpass',1500,2,.12,.2,.05,p);crackSnd(p,false)}
-function audioTick(){if(!ac||muted)return;const n=ac.currentTime,I=Math.min(1.2,intensity);rumbleG.gain.setTargetAtTime((lit?.03:0)+.32*I+.1*blow,n,.3);hissG.gain.setTargetAtTime((lit?.008:0)+.045*I,n,.3);bellG.gain.setTargetAtTime(blowing?.35*(.55+.45*Math.sin(t*4.5)):0,n,.06)}
+function hit(type,f,q,vol,dur,when,p){if(!ac||muted)return;const t0=ac.currentTime+(when||0),s=ac.createBufferSource();s.buffer=white;const fl=ac.createBiquadFilter();fl.type=type;fl.frequency.value=f;fl.Q.value=q;const g=ac.createGain();g.gain.setValueAtTime(.0001,t0);g.gain.linearRampToValueAtTime(vol,t0+.002);g.gain.exponentialRampToValueAtTime(.0001,t0+dur);s.connect(fl);fl.connect(g);out(g,p);s.start(t0,Math.random()*1.5,dur+.05)}
+function sample(buf,vol,p,when,rate){const s=ac.createBufferSource();s.buffer=buf;s.playbackRate.value=rate||1;const g=ac.createGain();g.gain.value=vol;s.connect(g);out(g,p);s.start(ac.currentTime+(when||0))}
+function crackSnd(p,big){if(!ac||muted)return;
+ if(!crBufs){hit('bandpass',R(1800,5500),R(1,4),big?.5:.2,big?.05:.012,0,p);return}
+ if(big){sample(pick(popBufs),R(.45,.75),p+R(-.15,.15),0,R(.85,1.15));return}
+ sample(pick(crBufs),R(.1,.42),p+R(-.2,.2),0,R(.8,1.25));if(Math.random()<.3)sample(pick(crBufs),R(.06,.2),p+R(-.3,.3),R(.03,.12),R(.8,1.25))}
+function thudSnd(p,v){if(!ac||muted)return;const t0=ac.currentTime,o=ac.createOscillator(),g=ac.createGain();o.type='sine';o.frequency.setValueAtTime(140,t0);o.frequency.exponentialRampToValueAtTime(48,t0+.22);g.gain.setValueAtTime(.0001,t0);g.gain.linearRampToValueAtTime(.6*v,t0+.006);g.gain.exponentialRampToValueAtTime(.0001,t0+.4);o.connect(g);out(g,p);o.start(t0);o.stop(t0+.45);hit('lowpass',700,.7,.35*v,.16,0,p);hit('bandpass',320,4,.3*v,.09,0,p);hit('bandpass',900,3,.12*v,.05,.01,p);if(crBufs&&v>.5){for(let i=0;i<3;i++)sample(pick(crBufs),R(.08,.2),p+R(-.3,.3),R(.05,.4))}}
+function whistleSnd(p){if(!ac||muted)return;const t0=ac.currentTime,d=R(.8,2),o=ac.createOscillator(),lf=ac.createOscillator(),lg=ac.createGain(),g=ac.createGain();o.frequency.value=R(1100,2300);lf.frequency.value=R(4,8);lg.gain.value=R(8,25);lf.connect(lg);lg.connect(o.frequency);g.gain.setValueAtTime(.0001,t0);g.gain.linearRampToValueAtTime(.02,t0+.3);g.gain.linearRampToValueAtTime(.014,t0+d*.7);g.gain.exponentialRampToValueAtTime(.0001,t0+d);o.connect(g);out(g,p);o.start(t0);lf.start(t0);o.stop(t0+d+.05);lf.stop(t0+d+.05)}
+function strikeSnd(){if(!ac||muted)return;const t0=ac.currentTime;
+ const s=ac.createBufferSource();s.buffer=white;const f=ac.createBiquadFilter();f.type='bandpass';f.frequency.value=3200;f.Q.value=.9;const g=ac.createGain();g.gain.setValueAtTime(0,t0);for(let k=0;k<7;k++)g.gain.setValueAtTime(R(.05,.3),t0+k*.02);g.gain.linearRampToValueAtTime(0,t0+.16);s.connect(f);f.connect(g);out(g,0);s.start(t0,Math.random(),.2);
+ const s2=ac.createBufferSource();s2.buffer=white;const f2=ac.createBiquadFilter();f2.type='lowpass';f2.frequency.setValueAtTime(350,t0+.14);f2.frequency.exponentialRampToValueAtTime(2600,t0+.32);f2.frequency.exponentialRampToValueAtTime(900,t0+.9);const g2=ac.createGain();g2.gain.setValueAtTime(0,t0+.14);g2.gain.linearRampToValueAtTime(.32,t0+.22);g2.gain.exponentialRampToValueAtTime(.001,t0+1.1);s2.connect(f2);f2.connect(g2);out(g2,0);s2.start(t0+.14,Math.random(),1.1);
+ if(crBufs)for(let i=0;i<4;i++)sample(pick(crBufs),R(.05,.14),R(-.2,.2),R(.3,1.1))}
+function scrapeSnd(p){if(!ac||muted)return;const t0=ac.currentTime;
+ for(const fr of[2150,3370,5230]){const o=ac.createOscillator(),g=ac.createGain();o.frequency.value=fr*R(.96,1.04);g.gain.setValueAtTime(.0001,t0);g.gain.linearRampToValueAtTime(.03,t0+.003);g.gain.exponentialRampToValueAtTime(.0001,t0+R(.18,.35));o.connect(g);out(g,p);o.start(t0);o.stop(t0+.4)}
+ const s=ac.createBufferSource();s.buffer=white;const f=ac.createBiquadFilter();f.type='bandpass';f.frequency.value=750;f.Q.value=1;const g=ac.createGain();g.gain.setValueAtTime(0,t0);for(let k=0;k<10;k++)g.gain.setValueAtTime(R(.03,.22),t0+.02+k*.03);g.gain.linearRampToValueAtTime(0,t0+.36);s.connect(f);f.connect(g);out(g,p);s.start(t0,Math.random(),.4);
+ if(crBufs){for(let i=0;i<6;i++)sample(pick(crBufs),R(.08,.3),p+R(-.3,.3),R(.04,.5),R(.9,1.3))}else crackSnd(p,false)}
+function audioTick(){if(!ac||muted)return;const n=ac.currentTime,I=Math.min(1.2,intensity),on=lit?1:0,fl=.85+.15*Math.sin(t*7.3)*Math.sin(t*2.1);
+ bellG.gain.setTargetAtTime(blowing?.22*(.55+.45*Math.sin(t*4.5)):0,n,.06);
+ if(!bedsOn)return;
+ roarG.gain.setTargetAtTime(on*(.05+.85*I+.4*blow)*fl,n,.25);
+ hissG.gain.setTargetAtTime(on*(.015+.28*I**1.5+.18*blow),n,.3);
+ dustG.gain.setTargetAtTime(on*(.06*Math.min(1,embers*3)+.42*Math.min(1,I)),n,.3)}
 document.addEventListener('visibilitychange',()=>{if(!ac)return;if(document.hidden)ac.suspend().catch(()=>{});else if(!muted)ac.resume().catch(()=>{})});
 
 /* ---------- UI ---------- */
 const icoOn='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg>';
 const icoOff='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M17 9l5 6M22 9l-5 6"/></svg>';
 function muteUi(){const b=$('mute');b.innerHTML=muted?icoOff:icoOn;b.setAttribute('aria-label',tr(muted?'unmute':'mute'));b.title=b.getAttribute('aria-label')}
-$('mute').addEventListener('click',()=>{muted=!muted;try{localStorage.setItem('cdf-mute',muted?'1':'0')}catch(e){}ensureAudio();if(ac){master.gain.setTargetAtTime(muted?0:.85,ac.currentTime,.05);if(!muted)ac.resume().catch(()=>{})}muteUi()});
+$('mute').addEventListener('click',()=>{muted=!muted;try{localStorage.setItem('cdf-mute',muted?'1':'0')}catch(e){}ensureAudio();if(ac){master.out.gain.setTargetAtTime(muted?0:1,ac.currentTime,.05);if(!muted)ac.resume().catch(()=>{})}muteUi()});
 function applyLang(){
  document.documentElement.lang=lang;document.title=tr('title');
  document.querySelectorAll('[data-i]').forEach(e=>{e.textContent=tr(e.dataset.i)});
